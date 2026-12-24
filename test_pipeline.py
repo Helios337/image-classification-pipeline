@@ -3,6 +3,9 @@
 Test script to verify the image classification pipeline components.
 """
 
+import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 import tempfile
@@ -21,7 +24,9 @@ from src.dataset import (
     get_val_transforms,
     create_dataloaders
 )
-from src.models import CustomResNet, CNNClassifier, Trainer
+from src.models import CustomResNet, CNNClassifier, Trainer, load_checkpoint
+
+ROOT = Path(__file__).resolve().parent
 
 
 def test_transforms():
@@ -165,6 +170,124 @@ def test_trainer_components():
     print("✅ Trainer components test passed!")
 
 
+def _write_colour_folders(root: Path, per_class: int = 10) -> None:
+    """Three easy classes: noisy red, green and blue squares."""
+    rng = np.random.RandomState(0)
+    for name, colour in {'blue': (40, 40, 200), 'green': (40, 200, 40), 'red': (200, 40, 40)}.items():
+        (root / name).mkdir(parents=True)
+        for i in range(per_class):
+            pixels = np.clip(np.array(colour) + rng.randint(-40, 40, (64, 64, 3)), 0, 255)
+            Image.fromarray(pixels.astype(np.uint8)).save(root / name / f'{i}.png')
+
+
+def test_custom_data_is_augmented():
+    """Training images are augmented and validation images are not."""
+    print("Testing augmentation of custom data...")
+    with tempfile.TemporaryDirectory() as temp_dir:
+        _write_colour_folders(Path(temp_dir) / 'images')
+        train_loader, val_loader, _ = create_dataloaders(
+            str(Path(temp_dir) / 'images'), image_size=64, num_workers=0
+        )
+        train, val = train_loader.dataset, val_loader.dataset
+        assert not all(torch.equal(train[0][0], train[0][0]) for _ in range(20)), "Training images never change"
+        assert all(torch.equal(val[0][0], val[0][0]) for _ in range(20)), "Validation images must not change"
+        assert not set(train.indices) & set(val.indices), "An image is in both sets"
+    print("✅ Custom data augmentation test passed!")
+
+
+def test_train_then_load():
+    """Train from the command line, then load the model in every place that uses it."""
+    print("Testing train, evaluate and serve...")
+    with tempfile.TemporaryDirectory() as temp_dir:
+        temp = Path(temp_dir)
+        _write_colour_folders(temp / 'images')
+        # Two workers for one of them, because that is what breaks when a transform cannot be pickled.
+        for model_name, workers in (('resnet18', '2'), ('cnn_classifier', '0')):
+            checkpoints, outputs = temp / model_name, temp / f'{model_name}_out'
+            subprocess.run(
+                [sys.executable, 'train.py', '--dataset', 'custom', '--data-dir', str(temp / 'images'),
+                 '--model', model_name, '--epochs', '2', '--batch-size', '8', '--image-size', '64',
+                 '--num-workers', workers, '--device', 'cpu', '--checkpoint-dir', str(checkpoints),
+                 '--log-dir', str(temp / 'logs')],
+                cwd=ROOT, check=True, capture_output=True, text=True, timeout=300,
+            )
+            best = checkpoints / 'best_model.pth'
+            _, checkpoint = load_checkpoint(str(best))
+            assert checkpoint['classes'] == ['blue', 'green', 'red'], "Class names were lost"
+
+            result = subprocess.run(
+                [sys.executable, str(ROOT / 'hermes_agent.py'), '--checkpoint', str(best), '--dataset', 'custom',
+                 '--data-dir', str(temp / 'images'), '--output-dir', str(outputs)],
+                cwd=temp, check=False, capture_output=True, text=True, timeout=300,
+            )
+            assert result.returncode == 0, result.stderr[-1500:]
+            predictions = json.loads((outputs / 'predictions.json').read_text())
+            assert [p['image_id'] for p in predictions] == list(range(6)), "Image numbers are wrong"
+            report = json.loads((outputs / 'classification_report.json').read_text())
+            right = [p['predicted_class'] == p['true_class'] for p in predictions]
+            assert abs(report['accuracy'] - sum(right) / 6) < 1e-6, "The report does not match the predictions"
+            assert (outputs / 'confusion_matrix.png').stat().st_size > 1000, "No confusion matrix"
+
+            check = (
+                "import sys; from fastapi.testclient import TestClient; import server\n"
+                "with TestClient(server.app) as c:\n"
+                "    assert c.get('/health').json()['model_loaded'], 'server did not load the model'\n"
+                "    r = c.post('/predict', files={'file': ('a.png', open(sys.argv[1], 'rb'), 'image/png')})\n"
+                "    assert r.status_code == 200, r.text\n"
+                "    assert r.json()['predicted_class'] in ('blue', 'green', 'red'), r.text\n"
+                "    assert 'What is in this picture?' in c.get('/').text, 'no upload page'\n"
+                "    r = c.post('/predict', files={'file': ('a.png', b'not a picture', 'image/png')})\n"
+                "    assert r.status_code == 400, r.text\n"
+            )
+            result = subprocess.run(
+                [sys.executable, '-c', check, str(temp / 'images' / 'red' / '0.png')],
+                cwd=ROOT, env={**os.environ, 'MODEL_PATH': str(best)},
+                capture_output=True, text=True, timeout=120,
+            )
+            assert result.returncode == 0, result.stderr[-1500:]
+    print("✅ Train, evaluate and serve test passed!")
+
+
+def test_server_turns_phone_photos():
+    """A phone saves a photo sideways with a note about how to turn it. The model must see it upright."""
+    print("Testing phone photos and a missing model...")
+    check = (
+        "import io, torch, server\n"
+        "from PIL import Image\n"
+        "from fastapi.testclient import TestClient\n"
+        "from src.dataset import get_val_transforms\n"
+        "seen = []\n"
+        "def model(x):\n"
+        "    seen.append(x[0]); return torch.zeros(1, 2)\n"
+        "upright = Image.new('RGB', (40, 80), 'black'); upright.paste('white', (0, 0, 40, 40))\n"
+        "note = Image.Exif(); note[0x0112] = 6\n"
+        "photo = io.BytesIO(); upright.rotate(90, expand=True).save(photo, 'JPEG', exif=note)\n"
+        "with TestClient(server.app) as c:\n"
+        "    send = lambda: c.post('/predict', files={'file': ('a.jpg', photo.getvalue(), 'image/jpeg')})\n"
+        "    assert send().status_code == 503, 'a missing model must be a clear error'\n"
+        "    server.app.state.model, server.app.state.classes = model, ['a', 'b']\n"
+        "    server.app.state.transform = get_val_transforms(32)\n"
+        "    assert send().status_code == 200\n"
+        "assert seen[0][:, :14].mean() > 1 > -1 > seen[0][:, 18:].mean(), 'the photo is not upright'\n"
+    )
+    result = subprocess.run(
+        [sys.executable, '-c', check], cwd=ROOT, env={**os.environ, 'MODEL_PATH': 'missing.pth'},
+        capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr[-1500:]
+    print("✅ Phone photo test passed!")
+
+
+def test_builtin_dataset_transform_works_with_workers():
+    """CIFAR-100 and Food-101 transforms reach worker processes on macOS and Windows."""
+    print("Testing dataset transforms with workers...")
+    import pickle
+    from src.dataset import AlbumentationsTransform
+    transform = pickle.loads(pickle.dumps(AlbumentationsTransform(get_val_transforms(32))))
+    assert transform(Image.new('RGB', (40, 40))).shape == (3, 32, 32)
+    print("✅ Worker transform test passed!")
+
+
 def main():
     """Run all tests."""
     print("Running image classification pipeline tests...\n")
@@ -174,7 +297,11 @@ def main():
         test_models()
         test_dataloader()
         test_trainer_components()
-        
+        test_builtin_dataset_transform_works_with_workers()
+        test_custom_data_is_augmented()
+        test_server_turns_phone_photos()
+        test_train_then_load()
+
         print("\n🎉 All tests passed! The pipeline is ready.")
         return 0
         

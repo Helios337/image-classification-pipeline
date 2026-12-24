@@ -1,22 +1,14 @@
-import os
 import json
 import time
 from pathlib import Path
-from typing import Dict, Tuple, List, Optional, Any
+from typing import Dict, Tuple, List, Optional
 
 import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader
 from torchvision import models
-import numpy as np
 from tqdm import tqdm
-
-# Custom datasets from dataset.py
-from src.dataset import (
-    get_train_transforms, get_val_transforms, 
-    create_dataloaders, load_cifar100, load_food101
-)
 
 
 class CNNClassifier(nn.Module):
@@ -107,30 +99,52 @@ class CustomResNet(nn.Module):
         return self.resnet(x)
 
 
+MODEL_CLASSES = {'resnet18': CustomResNet, 'cnn_classifier': CNNClassifier}
+
+
+def pick_device(name: str = 'auto') -> str:
+    """'auto' means an Nvidia card if there is one, then the graphics part of a Mac, then the processor."""
+    if name != 'auto':
+        return name
+    if torch.cuda.is_available():
+        return 'cuda'
+    return 'mps' if torch.backends.mps.is_available() else 'cpu'
+
+
+def load_checkpoint(path: str, device: str = 'cpu') -> Tuple[nn.Module, Dict]:
+    """
+    Rebuild the model that `Trainer` saved.
+
+    Returns the model, ready to predict, and the checkpoint with its `classes` and `image_size`.
+    """
+    checkpoint = torch.load(path, map_location=device, weights_only=True)
+    if 'model_state_dict' not in checkpoint:
+        raise ValueError(
+            f"{path} holds weights without class names. "
+            "It was saved by an older version of this project, so train the model again."
+        )
+    model = MODEL_CLASSES[checkpoint['model_type']](num_classes=len(checkpoint['classes']))
+    model.load_state_dict(checkpoint['model_state_dict'])
+    return model.to(device).eval(), checkpoint
+
+
 class EarlyStopping:
     """
     Early stopping to stop training when validation loss stops improving.
-    Saves the best model state dict when validation loss improves.
+    It only decides when to stop. `Trainer` saves the best model.
     """
 
-    def __init__(
-        self,
-        patience: int = 10,
-        min_delta: float = 0.001,
-        save_path: str = 'best_model.pth'
-    ):
+    def __init__(self, patience: int = 10, min_delta: float = 0.001):
         self.patience = patience
         self.min_delta = min_delta
         self.counter = 0
         self.best_loss = None
         self.early_stop = False
-        self.save_path = save_path
 
-    def __call__(self, val_loss: float, model_state_dict) -> bool:
+    def __call__(self, val_loss: float) -> bool:
         if self.best_loss is None or val_loss < self.best_loss - self.min_delta:
             self.best_loss = val_loss
             self.counter = 0
-            torch.save(model_state_dict, self.save_path)
         else:
             self.counter += 1
             if self.counter >= self.patience:
@@ -153,6 +167,7 @@ class Trainer:
         config: Optional[Dict] = None
     ):
         self.model = model.to(device)
+        self.model_type = next(name for name, cls in MODEL_CLASSES.items() if isinstance(model, cls))
         self.train_loader = train_loader
         self.val_loader = val_loader
         self.classes = classes
@@ -177,7 +192,7 @@ class Trainer:
         )
 
         # Training state
-        self.best_val_acc = 0.0
+        self.best_val_acc = -1.0  # Below any real accuracy, so the first epoch is always saved
         self.best_val_loss = float('inf')
         self.current_epoch = 0
         self.training_history: List[Dict] = []
@@ -272,8 +287,7 @@ class Trainer:
         # Early stopping (one instance for the whole training run)
         early_stopping = EarlyStopping(
             patience=self.config.get('early_stopping_patience', 10),
-            min_delta=0.001,
-            save_path=str(self.best_model_path)
+            min_delta=0.001
         )
 
         start_time = time.time()
@@ -312,13 +326,15 @@ class Trainer:
                     'optimizer_state_dict': self.optimizer.state_dict(),
                     'val_acc': val_metrics['accuracy'],
                     'val_loss': val_metrics['loss'],
-                    'classes': self.classes,
+                    'classes': list(self.classes),
+                    'model_type': self.model_type,
+                    'image_size': self.config.get('image_size', 224),
                 }
                 torch.save(checkpoint, self.best_model_path)
                 print(f"  -> New best model saved (val_acc: {self.best_val_acc:.2f}%)")
 
             # Early stopping check
-            if early_stopping(val_metrics['loss'], self.model.state_dict()):
+            if early_stopping(val_metrics['loss']):
                 print("Early stopping triggered")
                 break
 
@@ -378,14 +394,15 @@ class Trainer:
         """Export model to ONNX format."""
         try:
             self.model.eval()
-            dummy_input = torch.randn(1, 3, 224, 224).to(self.device)
+            image_size = self.config.get('image_size', 224)
+            dummy_input = torch.randn(1, 3, image_size, image_size).to(self.device)
 
             torch.onnx.export(
                 self.model,
                 dummy_input,
                 output_path,
                 export_params=True,
-                opset_version=11,
+                opset_version=18,
                 do_constant_folding=True,
                 input_names=['input'],
                 output_names=['output'],

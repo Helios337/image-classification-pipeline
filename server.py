@@ -8,23 +8,20 @@ import io
 import os
 from pathlib import Path
 import sys
-from typing import Optional
 
 import numpy as np
 import torch
-from PIL import Image
-import albumentations as A
-from albumentations.pytorch import ToTensorV2
+from PIL import Image, ImageOps
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from fastapi.responses import FileResponse
 import uvicorn
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent))
 
 from src.dataset import get_val_transforms
-from src.models import CustomResNet, CNNClassifier
+from src.models import load_checkpoint
 
 
 # Initialize FastAPI app
@@ -39,10 +36,7 @@ app.add_middleware(
 
 
 # Configuration from environment
-MODEL_PATH = os.environ.get('MODEL_PATH', '')
-DATASET_TYPE = os.environ.get('DATASET_TYPE', 'cifar100')
-DATA_DIR = os.environ.get('DATA_DIR', './data')
-MODEL_TYPE = os.environ.get('MODEL_TYPE', 'resnet')
+MODEL_PATH = os.environ.get('MODEL_PATH', './checkpoints/best_model.pth')
 DEVICE = os.environ.get('DEVICE', 'cpu')
 
 
@@ -50,56 +44,33 @@ DEVICE = os.environ.get('DEVICE', 'cpu')
 @app.on_event("startup")
 async def load_model():
     """Load the trained model when the application starts."""
-    app.state.config = {
-        'model_type': MODEL_TYPE,
-        'model_path': MODEL_PATH,
-        'device': DEVICE,
-    }
     app.state.model = None
+    app.state.model_type = None
     app.state.classes = []
     app.state.device = torch.device(DEVICE)
-    app.state.transform = get_val_transforms(image_size=224)
 
     if MODEL_PATH and Path(MODEL_PATH).exists():
         try:
-            _, num_classes = _load_model_from_checkpoint(MODEL_PATH)
+            _load_model_from_checkpoint(MODEL_PATH)
             app.state.model_loaded = True
-            print(f"Model loaded from {MODEL_PATH} ({num_classes} classes)")
+            print(f"Model loaded from {MODEL_PATH} ({len(app.state.classes)} classes)")
         except Exception as e:
             app.state.model_loaded = False
             print(f"Failed to load model from {MODEL_PATH}: {e}")
     else:
         app.state.model_loaded = False
-        if MODEL_PATH:
-            print(f"Model path set but not found: {MODEL_PATH}")
-        else:
-            print("No MODEL_PATH set — model will load on first request")
+        print(f"No model in '{MODEL_PATH}' yet. The server looks again at every request.")
 
     print(f"FastAPI application initialized (device={DEVICE})")
 
 
-def _load_model_from_checkpoint(checkpoint_path: str) -> tuple:
-    """Load model from checkpoint file, return (model, num_classes)."""
-    checkpoint = torch.load(checkpoint_path, map_location=DEVICE)
-    classes = checkpoint.get('classes', [])
-    num_classes = len(classes) if classes else checkpoint.get('num_classes', 10)
-
-    if MODEL_TYPE == 'resnet':
-        model = CustomResNet(num_classes=num_classes, dropout_rate=0.5)
-    elif MODEL_TYPE == 'cnn_classifier':
-        model = CNNClassifier(num_classes=num_classes, dropout_rate=0.5, pretrained=False)
-    else:
-        raise ValueError(f"Invalid model_type: {MODEL_TYPE}")
-
-    model.load_state_dict(checkpoint['model_state_dict'])
-    model.to(app.state.device)
-    model.eval()
-
+def _load_model_from_checkpoint(checkpoint_path: str) -> None:
+    """Load the model, its class names and the image size it was trained with."""
+    model, checkpoint = load_checkpoint(checkpoint_path, DEVICE)
     app.state.model = model
-    app.state.classes = classes
-    app.state.num_classes = num_classes
-
-    return model, num_classes
+    app.state.model_type = checkpoint['model_type']
+    app.state.classes = checkpoint['classes']
+    app.state.transform = get_val_transforms(image_size=checkpoint['image_size'])
 
 
 # Health check
@@ -110,8 +81,8 @@ async def health_check():
         "status": "healthy",
         "model_loaded": app.state.model_loaded if hasattr(app.state, 'model_loaded') else False,
         "device": DEVICE,
-        "model_type": MODEL_TYPE,
-        "num_classes": getattr(app.state, 'num_classes', 0),
+        "model_type": getattr(app.state, 'model_type', None),
+        "num_classes": len(getattr(app.state, 'classes', [])),
     }
 
 
@@ -122,21 +93,24 @@ async def predict_image(file: UploadFile = File(...)):
     Predict the class of an image.
     Returns JSON with predicted class and confidence scores.
     """
-    if not file.content_type.startswith('image/'):
+    if not (file.content_type or '').startswith('image/'):
         raise HTTPException(status_code=400, detail="File must be an image")
 
     try:
-        image_data = await file.read()
-        image = Image.open(io.BytesIO(image_data)).convert("RGB")
-        image_np = np.array(image)
+        image = Image.open(io.BytesIO(await file.read()))
+        # Phones save a photo sideways, with a note about how to turn it.
+        image_np = np.array(ImageOps.exif_transpose(image).convert("RGB"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="This picture cannot be read. Try a JPG or PNG file.")
 
+    try:
         # Lazy-load model on first request if not loaded at startup
         if app.state.model is None:
             if not MODEL_PATH or not Path(MODEL_PATH).exists():
                 raise HTTPException(
-                    status_code=500,
-                    detail=f"Model checkpoint not found at '{MODEL_PATH}'. "
-                           f"Set MODEL_PATH environment variable or train a model first."
+                    status_code=503,
+                    detail=f"There is no trained model in '{MODEL_PATH}'. "
+                           f"Train one first, or set MODEL_PATH to your model."
                 )
             _load_model_from_checkpoint(MODEL_PATH)
             app.state.model_loaded = True
@@ -188,21 +162,10 @@ async def predict_image(file: UploadFile = File(...)):
         raise HTTPException(status_code=500, detail=f"Error processing image: {str(e)}")
 
 
-# Root endpoint
-@app.get("/")
+@app.get("/", include_in_schema=False)
 async def root():
-    """Root endpoint."""
-    return {
-        "name": "Image Classification API",
-        "version": "1.0.0",
-        "endpoints": {
-            "health": "/health",
-            "predict": "/predict (POST multipart file)",
-            "docs": "/docs",
-        },
-        "model_loaded": getattr(app.state, 'model_loaded', False),
-        "model_type": MODEL_TYPE,
-    }
+    """A page for trying the model with your own picture."""
+    return FileResponse(Path(__file__).parent / "index.html")
 
 
 if __name__ == "__main__":
