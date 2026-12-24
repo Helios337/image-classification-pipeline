@@ -1,205 +1,132 @@
 #!/usr/bin/env python3
 """
-Hermes Agent Script: Complete Remaining Tasks for Image Classification Pipeline
+Check a trained model.
 
-This script automates the remaining components of the pipeline that need to be completed:
-1. Evaluation + Metrics (Slice 3) - Generate detailed evaluation metrics
-2. Prediction Export (Slice 4) - Export predictions to CSV/JSON
-3. REST API (Slice 5) - Update and test FastAPI server
-
-Run this script to complete the pipeline.
+It runs the model on every validation image once, then writes:
+1. how good it is: accuracy, a report per class and a confusion matrix
+2. every prediction, as CSV and JSON
+3. run_api.py, which starts the web server with this model
 """
 
-import sys
 import argparse
+import json
+import sys
+from collections import Counter
 from pathlib import Path
 
 import torch
-import numpy as np
 import pandas as pd
-import torchvision
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from src.dataset import load_cifar100, load_food101, create_dataloaders, get_val_transforms
-from src.models import CustomResNet, CNNClassifier, Trainer
+from src.dataset import load_cifar100, load_food101, create_dataloaders
+from src.models import load_checkpoint, pick_device
 
 
-def get_classes_from_checkpoint(checkpoint_path):
-    """Load classes list from checkpoint."""
-    checkpoint = torch.load(checkpoint_path, map_location='cpu')
-    return checkpoint.get('classes', [])
+def load_validation_data(dataset_type, data_dir, image_size):
+    """The same validation images, at the same size, that training used."""
+    loaders = {'cifar100': load_cifar100, 'food101': load_food101, 'custom': create_dataloaders}
+    _, val_loader, _ = loaders[dataset_type](
+        data_dir=data_dir, batch_size=64, image_size=image_size, num_workers=0
+    )
+    return val_loader
 
 
-def evaluate_model(checkpoint_path, data_dir, dataset_type='cifar100'):
-    """
-    Slice 3: Evaluate model on full validation set and generate metrics.
-    """
-    print("=" * 60)
-    print("SLICE 3: Evaluation + Metrics")
-    print("=" * 60)
-    
-    # Load checkpoint
-    checkpoint = torch.load(checkpoint_path, map_location='cpu')
-    classes = checkpoint.get('classes', [])
-    
-    # Create model
-    model = CustomResNet(num_classes=len(classes))
-    model.load_state_dict(checkpoint['model_state_dict'])
-    model.eval()
-    
-    # Load validation data
-    if dataset_type == 'cifar100':
-        _, val_loader, _ = load_cifar100(
-            data_dir=data_dir,
-            batch_size=64,
-            image_size=32,
-            num_workers=0
-        )
-    elif dataset_type == 'food101':
-        _, val_loader, _ = load_food101(
-            data_dir=data_dir,
-            batch_size=64,
-            image_size=224,
-            num_workers=0
-        )
-    
-    # Collect predictions
-    all_preds = []
-    all_targets = []
-    all_confidences = []
-    
+def predict_validation_set(checkpoint_path, data_dir, dataset_type='cifar100', device='auto'):
+    """Return the class names, the probability of every class for every image, and the right answers."""
+    device = pick_device(device)
+    model, checkpoint = load_checkpoint(checkpoint_path, device)
+    val_loader = load_validation_data(dataset_type, data_dir, checkpoint['image_size'])
+
+    probs, targets = [], []
     with torch.no_grad():
-        for inputs, targets in val_loader:
-            outputs = model(inputs)
-            _, predicted = torch.max(outputs, 1)
-            confidences = torch.softmax(outputs, dim=1).max(dim=1)[0]
-            
-            all_preds.extend(predicted.tolist())
-            all_targets.extend(targets.tolist())
-            all_confidences.extend(confidences.tolist())
-    
-    # Calculate metrics
-    accuracy = sum(p == t for p, t in zip(all_preds, all_targets)) / len(all_preds)
-    
-    # Generate classification report
-    from sklearn.metrics import classification_report, confusion_matrix, accuracy_score
-    report = classification_report(all_targets, all_preds, target_names=classes, output_dict=True)
-    cm = confusion_matrix(all_targets, all_preds)
-    
-    # Save metrics
-    output_dir = Path(checkpoint_path).parent / 'evaluation'
-    output_dir.mkdir(exist_ok=True)
-    
-    # Save classification report
-    import json
-    with open(output_dir / 'classification_report.json', 'w') as f:
-        json.dump(report, f, indent=4)
-    
-    # Save confusion matrix
+        for inputs, batch_targets in val_loader:
+            probs.append(torch.softmax(model(inputs.to(device)), dim=1).cpu())
+            targets.append(batch_targets)
+    return checkpoint['classes'], torch.cat(probs), torch.cat(targets)
+
+
+def evaluate_model(classes, probs, targets, output_dir):
+    """Measure the model and save a report per class and the confusion matrix."""
+    from sklearn.metrics import classification_report, confusion_matrix
     import matplotlib.pyplot as plt
+
+    predicted = probs.argmax(dim=1)
+    best_five = probs.topk(min(5, len(classes)), dim=1).indices
+    accuracy = (predicted == targets).float().mean().item()
+    top5_accuracy = (best_five == targets.unsqueeze(1)).any(dim=1).float().mean().item()
+
+    labels = list(range(len(classes)))
+    report = classification_report(
+        targets, predicted, labels=labels, target_names=classes, output_dict=True, zero_division=0
+    )
+    cm = confusion_matrix(targets, predicted, labels=labels)
+    mistakes = Counter(
+        (classes[t], classes[p]) for t, p in zip(targets.tolist(), predicted.tolist()) if t != p
+    )
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with open(output_dir / 'classification_report.json', 'w') as f:
+        json.dump({**report, 'top_5_accuracy': top5_accuracy}, f, indent=4)
+
     fig, ax = plt.subplots(figsize=(10, 8))
     ax.imshow(cm, cmap='Blues')
     ax.set_xlabel('Predicted')
     ax.set_ylabel('True')
     ax.set_title('Confusion Matrix')
-    plt.savefig(output_dir / 'confusion_matrix.png')
+    if len(classes) <= 30:  # More names than this do not fit
+        ax.set_xticks(labels, classes, rotation=90)
+        ax.set_yticks(labels, classes)
+    plt.savefig(output_dir / 'confusion_matrix.png', bbox_inches='tight')
     plt.close()
-    
-    print(f"Validation Accuracy: {accuracy:.4f}")
-    print(f"Evaluation saved to: {output_dir}")
-    
+
+    print(f"Validation images: {len(targets)}")
+    print(f"Accuracy: {accuracy:.2%}")
+    if len(classes) > 5:
+        print(f"Right answer among the first five: {top5_accuracy:.2%}")
+    if mistakes:
+        print("Most common mistakes:")
+        for (true, wrong), count in mistakes.most_common(5):
+            print(f"  {true} taken for {wrong}: {count}")
     return {
         'accuracy': accuracy,
+        'top_5_accuracy': top5_accuracy,
         'classification_report': report,
         'confusion_matrix': cm.tolist(),
-        'output_dir': str(output_dir)
     }
 
 
-def export_predictions(checkpoint_path, output_path, dataset_type='cifar100', data_dir='./data'):
-    """
-    Slice 4: Export predictions to CSV/JSON format.
-    """
-    print("=" * 60)
-    print("SLICE 4: Export Predictions (CSV/JSON)")
-    print("=" * 60)
-    
-    # Load checkpoint
-    checkpoint = torch.load(checkpoint_path, map_location='cpu')
-    classes = checkpoint.get('classes', [])
-    
-    # Load validation data
-    if dataset_type == 'cifar100':
-        _, val_loader, _ = load_cifar100(
-            data_dir=data_dir,
-            batch_size=64,
-            image_size=32,
-            num_workers=0
-        )
-    elif dataset_type == 'food101':
-        _, val_loader, _ = load_food101(
-            data_dir=data_dir,
-            batch_size=64,
-            image_size=224,
-            num_workers=0
-        )
-    
-    # Create model
-    model = CustomResNet(num_classes=len(classes))
-    model.load_state_dict(checkpoint['model_state_dict'])
-    model.eval()
-    
+def export_predictions(classes, probs, targets, output_path):
+    """Save every prediction as JSON, and as CSV next to it."""
     predictions = []
-    
-    with torch.no_grad():
-        for idx, (inputs, targets) in enumerate(val_loader):
-            outputs = model(inputs)
-            probs = torch.softmax(outputs, dim=1)
-            
-            for i, (prob, target) in enumerate(zip(probs, targets)):
-                pred_idx = prob.argmax().item()
-                predictions.append({
-                    'image_id': idx * len(inputs) + i,
-                    'predicted_class': classes[pred_idx] if classes else str(pred_idx),
-                    'predicted_index': pred_idx,
-                    'true_class': classes[target.item()] if classes else str(target.item()),
-                    'true_index': target.item(),
-                    'confidence': prob[pred_idx].item(),
-                    'top_5_predictions': [
-                        {
-                            'class': classes[i] if classes else str(i),
-                            'confidence': float(prob[i])
-                        }
-                        for i in prob.topk(5).indices.tolist()
-                    ]
-                })
-    
-    # Export to CSV
-    df = pd.DataFrame(predictions)
-    df.to_csv(output_path.replace('.json', '.csv'), index=False)
-    
-    # Export to JSON
-    import json
+    for prob, target in zip(probs, targets.tolist()):
+        best_five = prob.topk(min(5, len(classes))).indices.tolist()
+        predictions.append({
+            'image_id': len(predictions),
+            'predicted_class': classes[best_five[0]],
+            'predicted_index': best_five[0],
+            'true_class': classes[target],
+            'true_index': target,
+            'confidence': prob[best_five[0]].item(),
+            'top_5_predictions': [
+                {'class': classes[i], 'confidence': prob[i].item()} for i in best_five
+            ],
+        })
+
+    output_path = Path(output_path)
+    pd.DataFrame(predictions).to_csv(output_path.with_suffix('.csv'), index=False)
     with open(output_path, 'w') as f:
         json.dump(predictions, f, indent=4)
-    
-    print(f"Predictions exported to:")
-    print(f"  - CSV: {output_path.replace('.json', '.csv')}")
-    print(f"  - JSON: {output_path}")
-    
     return predictions
 
 
-def create_api_run_script(checkpoint_path, data_dir, dataset_type):
+def create_api_run_script(checkpoint_path):
     """Create a script for running the API server."""
-    
-    api_script = f"""
-#!/usr/bin/env python3
+
+    api_script = f"""#!/usr/bin/env python3
 import os
-os.environ['MODEL_PATH'] = '{checkpoint_path}'
-os.environ['DATASET_TYPE'] = '{dataset_type}'
-os.environ['DATA_DIR'] = '{data_dir}'
+os.environ['MODEL_PATH'] = {str(Path(checkpoint_path).resolve())!r}
 
 from server import app
 import uvicorn
@@ -207,54 +134,31 @@ import uvicorn
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)
 """
-    
+
     script_path = Path('run_api.py')
     script_path.write_text(api_script)
     script_path.chmod(0o755)
-    
-    print(f"API run script created: {script_path}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Complete image classification pipeline')
+    parser = argparse.ArgumentParser(description='Check a trained model and save its predictions')
     parser.add_argument('--checkpoint', type=str, required=True, help='Path to model checkpoint')
     parser.add_argument('--dataset', type=str, default='cifar100', choices=['cifar100', 'food101', 'custom'])
     parser.add_argument('--data-dir', type=str, default='./data')
     parser.add_argument('--output-dir', type=str, default='./outputs')
-    
+    parser.add_argument('--device', type=str, default='auto', help='auto, cuda, mps or cpu')
+
     args = parser.parse_args()
-    
-    # Create output directory
-    Path(args.output_dir).mkdir(parents=True, exist_ok=True)
-    
-    # Slice 3: Evaluate
-    eval_results = evaluate_model(
-        checkpoint_path=args.checkpoint,
-        data_dir=args.data_dir,
-        dataset_type=args.dataset
+
+    classes, probs, targets = predict_validation_set(
+        args.checkpoint, args.data_dir, args.dataset, args.device
     )
-    
-    # Slice 4: Export predictions
-    predictions = export_predictions(
-        checkpoint_path=args.checkpoint,
-        output_path=f"{args.output_dir}/predictions.json",
-        dataset_type=args.dataset,
-        data_dir=args.data_dir
-    )
-    
-    # Create API run script
-    create_api_run_script(
-        checkpoint_path=args.checkpoint,
-        data_dir=args.data_dir,
-        dataset_type=args.dataset
-    )
-    
-    print("\n" + "=" * 60)
-    print("Pipeline Completed Successfully!")
-    print("=" * 60)
-    print(f"Evaluation: {eval_results['output_dir']}")
-    print(f"Predictions: {args.output_dir}/predictions.json")
-    print(f"Run API: python run_api.py")
+    evaluate_model(classes, probs, targets, args.output_dir)
+    export_predictions(classes, probs, targets, Path(args.output_dir) / 'predictions.json')
+    create_api_run_script(args.checkpoint)
+
+    print(f"\nReport, confusion matrix and predictions are in {args.output_dir}")
+    print("Start the server with this model: python run_api.py")
 
 
 if __name__ == '__main__':

@@ -5,7 +5,6 @@ Supports CIFAR-100, Food-101, and custom datasets.
 """
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
@@ -15,7 +14,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).parent))
 
 from src.dataset import load_cifar100, load_food101, create_dataloaders
-from src.models import CustomResNet, CNNClassifier, Trainer
+from src.models import CustomResNet, CNNClassifier, Trainer, pick_device
 
 
 def parse_args():
@@ -72,6 +71,8 @@ def parse_args():
                         help='Number of data loader workers')
     parser.add_argument('--seed', type=int, default=42,
                         help='Random seed')
+    parser.add_argument('--device', type=str, default='auto',
+                        help='auto, cuda, mps or cpu')
     
     return parser.parse_args()
 
@@ -84,7 +85,7 @@ def main():
     torch.cuda.manual_seed_all(args.seed)
     
     # Device
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    device = pick_device(args.device)
     print(f"Using device: {device}")
     
     # Load dataset

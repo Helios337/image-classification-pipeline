@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Image classification</title>
+<style>
+  :root { color-scheme: light; --ink: #1c2321; --muted: #56615d; --line: #d5dcd9; --accent: #1d6b57; --track: #e6ebe9; --bad: #a92a1f; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f5f7f6; color: var(--ink); font: 16px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 40px 20px 64px; }
+  h1 { margin: 0 0 4px; font-size: 28px; line-height: 1.25; }
+  p { margin: 0; }
+  .muted { color: var(--muted); }
+  form { display: flex; flex-wrap: wrap; gap: 16px; align-items: end; margin: 28px 0; padding: 20px; background: #fff; border: 1px solid var(--line); border-radius: 10px; }
+  label { display: grid; gap: 6px; flex: 1 1 260px; min-width: 0; font-size: 14px; font-weight: 600; }
+  input, button { height: 42px; font: inherit; font-weight: 400; border-radius: 6px; }
+  input { width: 100%; padding: 7px 10px; border: 1px solid #a5b0ac; background: #fff; }
+  button { padding: 0 20px; border: 0; background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
+  button:disabled { background: #87938f; cursor: default; }
+  :focus-visible { outline: 3px solid #8fd0bf; outline-offset: 2px; }
+  #message { color: var(--bad); }
+  #result { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 28px; align-items: start; }
+  #picture { display: block; width: 100%; border-radius: 8px; }
+  #answer { font-size: 22px; font-weight: 700; line-height: 1.3; }
+  ol { list-style: none; margin: 20px 0 0; padding: 0; display: grid; gap: 12px; }
+  li { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; }
+  li .bar { grid-column: 1 / -1; height: 8px; border-radius: 4px; background: var(--track); overflow: hidden; }
+  li .bar i { display: block; height: 100%; min-width: 2px; background: var(--accent); }
+  li span:nth-child(2) { font-variant-numeric: tabular-nums; }
+  details { margin-top: 24px; color: var(--muted); font-size: 14px; }
+  summary { cursor: pointer; }
+  details p { margin-top: 8px; }
+  footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line); font-size: 14px; color: var(--muted); }
+  a { color: var(--accent); }
+  [hidden] { display: none !important; }
+  @media (max-width: 640px) { #result { grid-template-columns: minmax(0, 1fr); } #picture { max-height: 320px; object-fit: contain; object-position: left; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>What is in this picture?</h1>
+  <p class="muted">Choose a picture and the model names what it sees. The picture is not saved.</p>
+
+  <form id="form">
+    <label>Picture
+      <input id="file" type="file" accept="image/*" required>
+    </label>
+    <button id="send">Name it</button>
+  </form>
+
+  <p id="message" role="alert" hidden></p>
+
+  <section id="result" aria-live="polite" hidden>
+    <img id="picture" alt="The picture you chose">
+    <div>
+      <p id="answer"></p>
+      <p id="detail" class="muted"></p>
+      <ol id="list"></ol>
+      <details>
+        <summary id="count"></summary>
+        <p id="classes"></p>
+      </details>
+    </div>
+  </section>
+
+  <footer>Programs can use the <a href="/docs">API</a>.</footer>
+</main>
+<script>
+  const $ = id => document.getElementById(id);
+  const percent = x => x > 0 && x < 0.01 ? 'under 1%' : Math.round(100 * x) + '%';
+  const name = x => x.replaceAll('_', ' ');
+
+  function show(answer) {
+    const best = name(answer.predicted_class);
+    const known = Object.keys(answer.confidence_scores).map(name);
+    const sure = answer.confidence >= 0.5;
+    $('answer').textContent = sure ? best[0].toUpperCase() + best.slice(1) : `Not sure, maybe ${best}`;
+    $('detail').textContent = sure
+      ? `The model is ${percent(answer.confidence)} sure.`
+      : `The model is only ${percent(answer.confidence)} sure. It may not know what is in this picture.`;
+    $('list').replaceChildren(...answer.top_5_predictions.map(guess => {
+      const row = document.createElement('li'), label = document.createElement('span');
+      const share = document.createElement('span'), bar = document.createElement('span'), fill = document.createElement('i');
+      label.textContent = name(guess.class);
+      share.textContent = percent(guess.confidence);
+      bar.className = 'bar';
+      fill.style.width = 100 * guess.confidence + '%';
+      bar.append(fill);
+      row.append(label, share, bar);
+      return row;
+    }));
+    $('count').textContent = `The ${known.length} things this model knows`;
+    $('classes').textContent = known.sort().join(', ');
+    $('result').hidden = false;
+  }
+
+  $('form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const file = $('file').files[0], body = new FormData();
+    body.append('file', file);
+    $('message').hidden = $('result').hidden = true;
+    $('send').disabled = true;
+    $('send').textContent = 'Looking...';
+    try {
+      const response = await fetch('/predict', { method: 'POST', body });
+      const answer = await response.json();
+      if (!response.ok) throw new Error(typeof answer.detail === 'string' ? answer.detail : 'The server could not read this picture.');
+      URL.revokeObjectURL($('picture').src);
+      $('picture').src = URL.createObjectURL(file);
+      show(answer);
+    } catch (error) {
+      $('message').textContent = error instanceof TypeError ? 'The server does not answer. Is it still running?' : error.message;
+      $('message').hidden = false;
+    } finally {
+      $('send').disabled = false;
+      $('send').textContent = 'Name it';
+    }
+  });
+</script>
+</body>
+</html>
